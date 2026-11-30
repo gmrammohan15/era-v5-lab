@@ -22,6 +22,7 @@ USER = "gmrammohan"
 FORK = "https://github.com/gmrammohan15/era-v5-lab.git"
 PIP = ["transformers==5.19.0", "math-verify==0.9.0", "pyyaml", "pytest"]
 STAGE = "teams/10-post-training/capstone/kaggle_e2e/stage.py"
+REHEARSAL = "teams/10-post-training/capstone/kaggle_e2e/rehearsal.py"
 
 
 SESSION_S = 11.5 * 3600  # Kaggle stops a GPU session at 12 h and keeps no output of a stopped session
@@ -29,6 +30,9 @@ AFTER_GRPO_S = 4500  # final held-out evaluation, final model, the two GRPO eval
 GRPO_SECONDS = "GRPO_SECONDS"  # replaced in the kernel by min(--grpo-seconds, the session time left)
 BLOCKING = ("prep", "smoke")  # any other failed stage leaves the stages that do not need it running
 MIN_GRPO_S = 1800
+# rehearsal: estimated 1.5 h (prep 5 min, smoke 35, SFT full+dt 20, RL+lora 20, router 10); the kernel kills what is
+# still running at the cap so a stuck stage cannot spend the free weekly GPU quota (20 h plan, 15.84 h used)
+REHEARSAL_CAP_S = 2.5 * 3600
 
 
 def resolve_group(group: list, elapsed: float, grpo_cap: int) -> tuple[list, str | None]:
@@ -101,6 +105,14 @@ def plans(grpo_steps: int, grpo_seconds: int, sft_model: str) -> dict:
                            ["eval", "--model", "/kaggle/working/w/grpo_hybrid_muon/final_model",
                             "--name", "grpo_hybrid_muon", "--gpu", "1"]]],
                "keep": ["eval_grpo_adamw", "eval_grpo_hybrid_muon"]},
+        "rehearsal": {"title": "g10-rehearsal-qwen-granite", "sources": [], "stage": REHEARSAL,
+                      "max_session_s": REHEARSAL_CAP_S,
+                      "groups": [[["prep"]], [["smoke"]],
+                                 [["sft", "--arm", "full", "--gpu", "0"], ["sft", "--arm", "dt", "--gpu", "1"]],
+                                 [["rl", "--gpu", "0"], ["sft", "--arm", "lora", "--gpu", "1"]],
+                                 [["router", "--gpu", "1"]]],
+                      "keep": ["prep", "smoke", "smoke_sft_full", "smoke_sft_lora", "smoke_sft_dt", "smoke_rl",
+                               "smoke_router", "sft_full", "sft_lora", "sft_dt", "rl_dt", "router"]},
     }
 
 
@@ -112,6 +124,7 @@ KEEP = {keep!r}
 LINK = {link!r}
 GRPO_CAP = {grpo_seconds}
 SESSION_S, AFTER_GRPO_S, MIN_GRPO_S = {session}, {after_grpo}, {min_grpo}
+MAX_S = {max_s}
 GRPO_SECONDS, BLOCKING = {placeholder!r}, {blocking!r}
 {helpers}
 W = pathlib.Path("/kaggle/working/w")
@@ -138,7 +151,19 @@ for group in GROUPS:
     if skip:
         status["groups"].append({{"argv": group, "skipped": skip}})
         continue
+    if time.time() - t0 > MAX_S:
+        status["groups"].append({{"argv": group, "skipped": "session cap"}})
+        continue
     procs = [subprocess.Popen([sys.executable, str(R / {stage!r}), *argv, "--work", str(W)]) for argv in group]
+    for p in procs:
+        try:
+            p.wait(timeout=max(0.0, MAX_S - (time.time() - t0)))
+        except subprocess.TimeoutExpired:
+            for q in procs:
+                if q.poll() is None:
+                    q.kill()
+            status["capped_at_s"] = round(time.time() - t0, 1)
+            break
     codes = [p.wait() for p in procs]
     status["groups"].append({{"argv": group, "exit": codes, "elapsed_s": round(time.time() - t0, 1)}})
     (pathlib.Path("/kaggle/working") / "status.json").write_text(json.dumps(status, indent=1))
@@ -163,8 +188,8 @@ def kernel_files(kernel: str, sha: str, plan: dict) -> tuple[str, dict]:
     grpo_seconds = plan.get("grpo_seconds", 16200)
     script = KERNEL.format(kernel=kernel, sha=sha, groups=plan["groups"], keep=plan["keep"], link=plan.get("link"),
                            pip=" ".join(PIP),
-                           fork=FORK, stage=STAGE, session=SESSION_S, after_grpo=AFTER_GRPO_S, min_grpo=MIN_GRPO_S,
-                           grpo_seconds=int(grpo_seconds), placeholder=GRPO_SECONDS, blocking=BLOCKING,
+                           fork=FORK, stage=plan.get("stage", STAGE), session=SESSION_S, after_grpo=AFTER_GRPO_S, min_grpo=MIN_GRPO_S,
+                           grpo_seconds=int(grpo_seconds), max_s=int(plan.get("max_session_s", SESSION_S)), placeholder=GRPO_SECONDS, blocking=BLOCKING,
                            helpers="\n".join(inspect.getsource(f) for f in (resolve_group, stops_run)))
     meta = {"id": f"{USER}/{plan['title']}", "title": plan["title"], "code_file": "kernel.py", "language": "python",
             "kernel_type": "script", "is_private": True, "enable_gpu": True, "enable_internet": True,
@@ -175,7 +200,7 @@ def kernel_files(kernel: str, sha: str, plan: dict) -> tuple[str, dict]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--kernel", required=True, choices=("full", "k0", "k1", "k3", "k4", "k5"))
+    ap.add_argument("--kernel", required=True, choices=("full", "k0", "k1", "k3", "k4", "k5", "rehearsal"))
     ap.add_argument("--sha", required=True)
     ap.add_argument("--dir", type=Path, required=True, help="scratch folder for the generated kernel (not the repo)")
     ap.add_argument("--grpo-steps", type=int, default=100)

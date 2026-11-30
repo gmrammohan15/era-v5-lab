@@ -106,18 +106,19 @@ def write_manifest(stage_dir: Path, info: dict, files: list[Path]) -> None:
     (stage_dir / "manifest.json").write_text(json.dumps(info, indent=1))
 
 
-def download(work: Path) -> dict:
+def download(work: Path, model_pin: tuple = PINS["model"], tokenizer_sha256: str | None = TOKENIZER_SHA256) -> dict:
+    """Pinned model, Dolly and RLVR-GSM files. tokenizer_sha256 None: the revision pin alone (the hash is recorded)."""
     from huggingface_hub import hf_hub_download, snapshot_download  # noqa: PLC0415
 
     src = work / "src"
-    model_dir = Path(snapshot_download(PINS["model"][0], revision=PINS["model"][1], local_dir=src / "model",
+    model_dir = Path(snapshot_download(model_pin[0], revision=model_pin[1], local_dir=src / "model",
                                        allow_patterns=["*.json", "*.safetensors", "*.txt"]))
     dolly = Path(hf_hub_download(PINS["dolly"][0], "databricks-dolly-15k.jsonl", revision=PINS["dolly"][1],
                                  repo_type="dataset", local_dir=src / "dolly"))
     gsm = {s: Path(hf_hub_download(PINS["gsm"][0], f"data/{s}-00000-of-00001.parquet", revision=PINS["gsm"][1],
                                    repo_type="dataset", local_dir=src / "gsm")) for s in ("train", "test")}
-    if sha256_file(model_dir / "tokenizer.json") != TOKENIZER_SHA256:
-        raise RuntimeError("SmolLM2 tokenizer.json is not the pinned one")
+    if tokenizer_sha256 is not None and sha256_file(model_dir / "tokenizer.json") != tokenizer_sha256:
+        raise RuntimeError(f"{model_pin[0]} tokenizer.json is not the pinned one")
     return {"model": model_dir, "dolly": dolly, "gsm_train": gsm["train"], "gsm_test": gsm["test"]}
 
 
@@ -168,13 +169,13 @@ def install_template(model_dir: Path) -> None:
     (model_dir / "chat_template.jinja").write_text(template, encoding="utf-8")
 
 
-def stage_prep(args) -> dict:
+def stage_prep(args, model_pin: tuple = PINS["model"], tokenizer_sha256: str | None = TOKENIZER_SHA256) -> dict:
     work = Path(args.work)
     sd = work / "prep"
     sd.mkdir(parents=True, exist_ok=True)
     log = sd / "prep.log"
     t0 = time.time()
-    src = download(work)
+    src = download(work, model_pin, tokenizer_sha256)
     bg = load_module("g10_build_gsm", TEAM / "rl-data" / "build_gsm.py")
     import pyarrow.parquet as pq  # noqa: PLC0415
 
@@ -215,7 +216,8 @@ def stage_prep(args) -> dict:
     sft_test.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in tagged if r["split"] == "test"))
     template = (TEAM / "chat-format" / "chat_template.jinja").read_text(encoding="utf-8")
     parity = prompt_parity(src["model"], rows, template)
-    info = {"stage": "prep", "pins": PINS, "seconds": round(time.time() - t0, 1),
+    info = {"stage": "prep", "pins": {**PINS, "model": model_pin}, "seconds": round(time.time() - t0, 1),
+            "tokenizer_sha256": sha256_file(src["model"] / "tokenizer.json"),
             "gsm": {"train_rows": len(train_recs) + len(flagged_gsm), "flagged": sorted(flagged_gsm),
                     "rl_train": len(rl_train), "rl_heldout": len(rl_held), "eval": len(eval_ids), "skipped": skipped},
             "dolly": {"rows": len(dolly_rows), "flagged": sorted(flagged_dolly), "sft_rows": len(rows),
