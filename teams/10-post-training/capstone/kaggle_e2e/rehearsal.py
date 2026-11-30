@@ -39,6 +39,8 @@ import stage  # noqa: E402
 
 TEAM, PY = stage.TEAM, stage.PY
 QWEN = ("Qwen/Qwen2.5-0.5B", "060db6499f32faf8b98477b0a26969ef7d8b9987", "model")
+# retok.py marker map for Qwen2.5: its 22 added tokens (151643..151664) are the ones of the qwen3 profile, in order
+QWEN_PROFILE = "qwen3"
 GRANITE = ("ibm-granite/granite-3.0-1b-a400m-base", "d91cbed802d85eb1b32374623331f6ab2b37403a", "model")
 GRANITE_ROUTER = r"(^|\.)block_sparse_moe\.router\.weight$"  # not matched by rl-loop's default router patterns
 ATTENTION = r"self_attn\.(q|k|v|o)_proj\.weight$"  # Granite's trainable set: 1.38B in FP32 with AdamW does not fit a T4
@@ -322,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--arm", choices=tuple(SFT_ARMS), default="full")
     ap.add_argument("--gpu", type=int)
     args = ap.parse_args(argv)
+    os.environ["G10_SURROGATE_PROFILE"] = QWEN_PROFILE  # inherited by retok.py, train.py and evaluate.py
     fn = {"fetch": lambda a: {"stage": "fetch", **{k: str(v) for k, v in download_all(Path(a.work)).items()}},
           "prep": stage_prep, "smoke": stage_smoke, "sft": stage_sft, "rl": stage_rl, "router": stage_router}
     info = fn[args.stage](args)

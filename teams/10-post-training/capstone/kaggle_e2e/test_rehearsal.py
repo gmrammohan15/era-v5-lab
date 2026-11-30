@@ -32,6 +32,43 @@ def test_sft_cmd_per_arm(tmp_path, arm, flag):
     assert "--grad-checkpointing" in cmd
 
 
+def test_main_selects_the_qwen_marker_profile_for_every_stage(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setenv("G10_SURROGATE_PROFILE", "smollm2")  # restored after the test; main() overwrites it
+    monkeypatch.setattr(rehearsal, "stage_prep", lambda a: seen.append(rehearsal.os.environ["G10_SURROGATE_PROFILE"]) or {})
+    rehearsal.main(["prep", "--work", str(tmp_path)])
+    assert seen == [rehearsal.QWEN_PROFILE]
+
+
+_CHECK = textwrap.dedent("""
+    import importlib.util, json, sys
+    from tokenizers import Tokenizer, models
+    spec = importlib.util.spec_from_file_location("retok", sys.argv[1])
+    retok = importlib.util.module_from_spec(spec); spec.loader.exec_module(retok)
+    specials = json.loads(sys.argv[2])
+    vocab = {"t0": 0, **{s: 151643 + i for i, s in enumerate(specials)}}
+    tok = Tokenizer(models.WordLevel(vocab, unk_token="t0"))
+    tok.add_special_tokens(specials)
+    retok.check_tokenizer(tok)
+""")
+QWEN25_SPECIALS = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|object_ref_start|>", "<|object_ref_end|>",
+                   "<|box_start|>", "<|box_end|>", "<|quad_start|>", "<|quad_end|>", "<|vision_start|>",
+                   "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>", "<tool_call>", "</tool_call>",
+                   "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"]
+
+
+@parametrize("profile, ok", [(rehearsal.QWEN_PROFILE, True), ("smollm2", False)])
+def test_qwen25_special_ids_pass_only_the_qwen_profile(profile, ok):
+    import subprocess
+
+    proc = subprocess.run([sys.executable, "-c", _CHECK, str(rehearsal.TEAM / "sft" / "bench" / "retok.py"),
+                           json.dumps(QWEN25_SPECIALS)], capture_output=True, text=True,
+                          env={**rehearsal.os.environ, "G10_SURROGATE_PROFILE": profile})
+    assert (proc.returncode == 0) is ok, proc.stderr[-500:]
+    if not ok:
+        assert "expected [0]" in proc.stderr
+
+
 def _prep(work: Path, n_held: int = 100) -> None:
     p = work / "prep"
     p.mkdir(parents=True)
