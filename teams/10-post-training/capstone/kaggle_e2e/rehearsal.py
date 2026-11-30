@@ -47,7 +47,8 @@ ATTENTION = r"self_attn\.(q|k|v|o)_proj\.weight$"  # Granite's trainable set: 1.
 
 SFT_STEPS, SFT_SAVE_EVERY = 30, 10
 SFT_COMMON = ["--batch-target-tokens", "4000", "--max-tokens", "2048", "--micro-tokens", "2048", "--warmup", "3",
-              "--log-every", "5", "--grad-checkpointing"]
+              "--log-every", "1", "--grad-checkpointing"]
+LOSS_WINDOW = 5  # one batch's loss varies by about 0.4 on Dolly, so loss_fell compares window means
 SFT_ARMS = {"full": ["--method", "full", "--lr", "2e-5"],
             "lora": ["--method", "lora", "--lr", "1e-3", "--lora-r", "16", "--lora-alpha", "32"],
             "dt": ["--method", "dt", "--lr", "2e-3"]}  # lrs: results/dt_sft_surrogate.md (dt), lora-arm jobs (1e-3)
@@ -109,8 +110,15 @@ def gpu_share_check(peak_mb: float | None, what: str) -> dict:
     return {"what": what, "peak_mb": peak_mb, "total_mb": round(total), "share": round(peak_mb / total, 3), "checked": True}
 
 
+def loss_windows(log: list[dict], window: int = LOSS_WINDOW) -> tuple[float, float]:
+    """Mean loss of the first and last `window` logged steps (the windows do not overlap)."""
+    if len(log) < 2 * window:
+        raise ValueError(f"{len(log)} logged steps, need {2 * window} for two loss windows")
+    return (sum(r["loss"] for r in log[:window]) / window, sum(r["loss"] for r in log[-window:]) / window)
+
+
 def stage_sft(args, steps: int = SFT_STEPS, tag: str | None = None, save_every: int = SFT_SAVE_EVERY,
-              keep_model: bool = False) -> dict:
+              keep_model: bool = False, require_loss_fall: bool = True) -> dict:
     work = Path(args.work)
     sd = work / (tag or f"sft_{args.arm}")
     env = stage.gpu_env(args.gpu)
@@ -125,15 +133,17 @@ def stage_sft(args, steps: int = SFT_STEPS, tag: str | None = None, save_every: 
     stage.install_template(sd / "model")
     rep = json.loads((sd / "train_report.json").read_text())
     info.update({k: rep.get(k) for k in ("first_loss", "last_loss", "train_seconds", "checks", "cuda_peak_allocated_mb")})
-    info["loss_fell"] = rep["last_loss"] < rep["first_loss"]
+    if require_loss_fall:
+        first, last = loss_windows(rep["log"])
+        info.update(loss_first_window=round(first, 4), loss_last_window=round(last, 4), loss_fell=last < first)
     info["memory"] = gpu_share_check(rep.get("cuda_peak_allocated_mb"), sd.name)
     (sd / "summary.json").write_text(json.dumps(info, indent=1))
     stage.write_manifest(sd, {k: v for k, v in info.items() if k != "cmd"},
                          [sd / "train_report.json", sd / "summary.json", sd / "model" / "model.safetensors"])
     if not keep_model and args.arm != "dt":  # the dt model is the RL start; the rl stage deletes it
         shutil.rmtree(sd / "model", ignore_errors=True)
-    if not info["loss_fell"]:
-        raise RuntimeError(f"{sd.name}: loss did not fall ({rep['first_loss']:.4f} -> {rep['last_loss']:.4f})")
+    if require_loss_fall and not info["loss_fell"]:
+        raise RuntimeError(f"{sd.name}: loss did not fall (mean of {LOSS_WINDOW} steps {first:.4f} -> {last:.4f})")
     return info
 
 
@@ -305,7 +315,8 @@ def stage_smoke(args) -> dict:
     g0 = argparse.Namespace(**{**vars(args), "gpu": 0})
     for arm in ("full", "lora", "dt"):
         a = argparse.Namespace(**{**vars(g0), "arm": arm})
-        info[f"sft_{arm}"] = stage_sft(a, steps=4, tag=f"smoke_sft_{arm}", save_every=2, keep_model=arm == "dt")
+        info[f"sft_{arm}"] = stage_sft(a, steps=4, tag=f"smoke_sft_{arm}", save_every=2, keep_model=arm == "dt",
+                                     require_loss_fall=False)  # 4 steps in warmup: mechanics only
     info["rl"] = stage_rl(g0, steps=2, pause_at=1, tag="smoke_rl", screen=None, model=work / "smoke_sft_dt" / "model",
                           heldout=8)
     info["router"] = stage_router(g0, steps=2, tag="smoke_router")

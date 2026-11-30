@@ -32,6 +32,30 @@ def test_sft_cmd_per_arm(tmp_path, arm, flag):
     assert "--grad-checkpointing" in cmd
 
 
+def _log(losses):
+    return [{"step": i + 1, "loss": x} for i, x in enumerate(losses)]
+
+
+@parametrize("losses, fell", [
+    ([2.0] * 5 + [1.5] * 5, True),
+    ([1.97, 2.39, 2.12, 1.98, 2.3] + [1.9, 1.7, 1.8, 1.6, 2.0], True),  # last batch above the first, windows fall
+    ([1.5] * 5 + [2.0] * 5, False),
+])
+def test_loss_windows_compare_means(losses, fell):
+    first, last = rehearsal.loss_windows(_log(losses))
+    assert (last < first) is fell
+
+
+def test_loss_windows_refuse_a_short_log():
+    with pytest.raises(ValueError, match="need 10"):
+        rehearsal.loss_windows(_log([2.0, 1.9, 1.8, 1.7]))
+
+
+def test_sft_logs_every_step_for_the_loss_windows(tmp_path):
+    cmd = rehearsal.sft_cmd(tmp_path, "full", rehearsal.SFT_STEPS, tmp_path / "o")
+    assert cmd[cmd.index("--log-every") + 1] == "1" and rehearsal.SFT_STEPS >= 2 * rehearsal.LOSS_WINDOW
+
+
 def test_main_selects_the_qwen_marker_profile_for_every_stage(tmp_path, monkeypatch):
     seen = []
     monkeypatch.setenv("G10_SURROGATE_PROFILE", "smollm2")  # restored after the test; main() overwrites it
