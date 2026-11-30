@@ -6,7 +6,8 @@ Qwen2.5-0.5B (dense)
   sft     Dolly SFT, one arm per call: full / lora / dt (loss falls). The full arm saves a resumable state every
           SFT_SAVE_EVERY updates; the run is killed once its first state exists and the same command resumes it.
   rl      DT then RL: objective_v1 on GSM8K from the DT model, paused after RL_PAUSE_AT updates (state saved) and
-          resumed by the same command; score files: screen.json, evals.jsonl, metrics.jsonl, summary.json.
+          resumed by the same command; score files: screen.json, evals.jsonl, metrics.jsonl, summary.json. The screen
+          is record-only here: a NO_GO verdict is kept as screen_verdict.json and RL runs on unscreened prompts.
 Granite-3.0-1B-A400M (MoE, 32 experts, 8 per token)
   router  RL on the toy task twice from the same seed: routers frozen, and a control with routers trainable. The
           frozen checksum must hold and the control's must move (the freeze is what holds it, not a zero gradient).
@@ -30,6 +31,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -57,6 +59,9 @@ RL_SCREEN = {"n": 64, "k": 8, "min_mixed": 4, "max_truncated": 0.5}
 ROUTER_STEPS = 10
 MAX_GPU_SHARE = 0.90
 KILL_TIMEOUT_S = 3600
+# Kaggle caps /kaggle/working at about 20 GB; resume states (fp32 weights + AdamW, about 6 GB at 0.5B) go to /tmp
+STATE_ROOT_ENV = "G10_STATE_ROOT"
+SFT_FULL_FREE_GB, RL_STATE_FREE_GB = 9.0, 8.0
 
 
 def sft_cmd(work: Path, arm: str, steps: int, out: Path, seed: int = 1, save_every: int = 0) -> list[str]:
@@ -110,6 +115,19 @@ def gpu_share_check(peak_mb: float | None, what: str) -> dict:
     return {"what": what, "peak_mb": peak_mb, "total_mb": round(total), "share": round(peak_mb / total, 3), "checked": True}
 
 
+def disk_check(path: Path, need_gb: float, what: str) -> dict:
+    """Refuse to start a stage whose saves would not fit (a full disk fails torch.save midway, after the GPU time)."""
+    path.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(path).free / 2**30
+    if free < need_gb:
+        raise RuntimeError(f"{what}: {free:.1f} GB free at {path}, need {need_gb:.1f} GB")
+    return {"path": str(path), "free_gb": round(free, 1), "need_gb": need_gb}
+
+
+def state_root() -> Path:
+    return Path(os.environ.get(STATE_ROOT_ENV, tempfile.gettempdir()))
+
+
 def loss_windows(log: list[dict], window: int = LOSS_WINDOW) -> tuple[float, float]:
     """Mean loss of the first and last `window` logged steps (the windows do not overlap)."""
     if len(log) < 2 * window:
@@ -126,7 +144,9 @@ def stage_sft(args, steps: int = SFT_STEPS, tag: str | None = None, save_every: 
     info = {"stage": sd.name, "arm": args.arm, "cmd": cmd[1:]}
     t0 = time.time()
     if args.arm == "full":  # bench: --save-every is not implemented for dt; lora/dt runs are short and restartable
+        info["disk"] = disk_check(work, SFT_FULL_FREE_GB, sd.name)
         info["kill_and_resume"] = run_killed_then_resumed(cmd, sd / "train_state.pt", sd / "train.log", env)
+        (sd / "train_state.pt").unlink(missing_ok=True)  # weights + AdamW moments; checked, no longer needed
     else:
         stage.run(cmd, sd / "train.log", env=env)
     info["seconds"] = round(time.time() - t0, 1)
@@ -148,7 +168,8 @@ def stage_sft(args, steps: int = SFT_STEPS, tag: str | None = None, save_every: 
 
 
 def rl_config(work: Path, model: Path, out: Path, steps: int = RL_STEPS, pause_at: int = RL_PAUSE_AT,
-              screen: dict | None = RL_SCREEN, device: str = "cuda", heldout: int = RL_HELDOUT) -> dict:
+              screen: dict | None = RL_SCREEN, device: str = "cuda", heldout: int = RL_HELDOUT,
+              state_dir: Path | None = None) -> dict:
     prep = work / "prep"
     held = out / "heldout_ids.txt"
     out.mkdir(parents=True, exist_ok=True)
@@ -156,7 +177,7 @@ def rl_config(work: Path, model: Path, out: Path, steps: int = RL_STEPS, pause_a
     train = {"algo": "objective_v1", "steps": steps, "prompts_per_step": 8, "k": 8, "max_new": 256,
              "temperature": 1.0, "lr": 5.0e-6, "ppo_epochs": 1, "grad_clip": 1.0, "eval_every": pause_at, "eval_k": 1,
              "sampler": "hf_batch", "sampler_max_rows": 64, "micro_rows": 2, "time_sync": device.startswith("cuda"),
-             "state_dir": str(out / "state"), "state_every": 1, "max_steps_this_call": pause_at}
+             "state_dir": str(state_dir or out / "state"), "state_every": 1, "max_steps_this_call": pause_at}
     if screen:
         train["screen"] = dict(screen)
     return {"seed": 1234, "device": device, "out_dir": str(out),
@@ -199,15 +220,28 @@ def stage_rl(args, steps: int = RL_STEPS, pause_at: int = RL_PAUSE_AT, tag: str 
     sd.mkdir(parents=True, exist_ok=True)
     model = model or work / "sft_dt" / "model"
     device = os.environ.get("G10_DEVICE", "cuda")
-    cfg = rl_config(work, model, sd, steps, pause_at, screen, device, heldout)
-    info = {"stage": tag, "start_model": str(model), **run_paused_then_resumed(cfg, sd, stage.gpu_env(args.gpu))}
-    result = info["result"]
-    status = result.get("status")
+    state = state_root() / f"g10_{tag}_state"
+    shutil.rmtree(state, ignore_errors=True)
+    info = {"stage": tag, "start_model": str(model), "disk": disk_check(state_root(), RL_STATE_FREE_GB, tag)}
+    cfg = rl_config(work, model, sd, steps, pause_at, screen, device, heldout, state)
+    run = run_paused_then_resumed(cfg, sd, stage.gpu_env(args.gpu))
+    status = run["result"].get("status")
     if status and str(status).startswith("NO_GO"):
-        raise RuntimeError(f"{tag}: {status} at the screen (see {sd / 'summary.json'})")
+        # record-only screen (rehearsal: mechanics, not quality): keep its files, train on unscreened prompts
+        (sd / "summary.json").rename(sd / "screen_verdict.json")
+        (sd / "config.yaml").rename(sd / "config_screen.yaml")
+        info["screen_verdict"] = status
+        cfg = rl_config(work, model, sd, steps, pause_at, None, device, heldout, state)
+        run = run_paused_then_resumed(cfg, sd, stage.gpu_env(args.gpu))
+    info.update(run)
+    result = info["result"]
+    if str(result.get("status", "")).startswith("NO_GO"):
+        raise RuntimeError(f"{tag}: {result['status']} without a screen")
     if result.get("steps") != steps:
         raise RuntimeError(f"{tag}: {result.get('steps')} of {steps} updates done")
     files = [sd / n for n in ("config.yaml", "summary.json", "metrics.jsonl", "evals.jsonl", "screen.json")]
+    if "screen_verdict" in info:
+        files += [sd / "screen_verdict.json", sd / "config_screen.yaml"]
     missing = [p.name for p in files if not p.is_file() and not (p.name == "screen.json" and not screen)]
     if missing:
         raise RuntimeError(f"{tag}: score files missing: {missing}")
@@ -215,7 +249,7 @@ def stage_rl(args, steps: int = RL_STEPS, pause_at: int = RL_PAUSE_AT, tag: str 
     info["heldout_curve"] = result.get("heldout_curve")
     (sd / "rehearsal.json").write_text(json.dumps(info, indent=1, default=str))
     stage.write_manifest(sd, {"stage": tag}, files + [sd / "rehearsal.json"])
-    shutil.rmtree(sd / "state", ignore_errors=True)  # 6 GB of fp32 weights and AdamW moments at 0.5B
+    shutil.rmtree(state, ignore_errors=True)  # 6 GB of fp32 weights and AdamW moments at 0.5B
     return info
 
 

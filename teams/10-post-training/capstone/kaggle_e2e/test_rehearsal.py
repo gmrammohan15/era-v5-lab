@@ -5,6 +5,7 @@ real rl-loop/train.py on a tiny random Granite-architecture MoE (CPU, no downloa
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import textwrap
@@ -108,6 +109,88 @@ def test_rl_config_pauses_saves_state_and_stops_on_the_chat_turn_end(tmp_path):
     assert m["stop_token"] == "<|im_end|>" and m["dense"] is True and m["kind"] == "hf"
     assert (tmp_path / "rl" / "heldout_ids.txt").read_text().split() == [f"h{i}" for i in range(64)]
     assert "screen" not in rehearsal.rl_config(tmp_path, tmp_path / "m", tmp_path / "rl2", screen=None)["train"]
+
+
+def test_disk_check_passes_and_refuses(tmp_path):
+    assert rehearsal.disk_check(tmp_path / "d", 0.001, "x")["free_gb"] > 0
+    with pytest.raises(RuntimeError, match="GB free at"):
+        rehearsal.disk_check(tmp_path / "d", 1e9, "x")
+
+
+def _fake_rl(calls, verdicts):
+    """Stand-in for run_paused_then_resumed: writes what train.py would, per call."""
+    def run(cfg, sd, env=None):
+        (sd / "config.yaml").write_text(json.dumps(cfg))
+        calls.append(cfg)
+        verdict = verdicts[len(calls) - 1]
+        if "screen" in cfg["train"]:
+            (sd / "screen.json").write_text("{}")
+        if verdict:
+            (sd / "summary.json").write_text(json.dumps({"status": verdict}))
+            return {"result": {"status": verdict}}
+        Path(cfg["train"]["state_dir"]).mkdir(parents=True, exist_ok=True)
+        for n in ("metrics.jsonl", "evals.jsonl"):
+            (sd / n).write_text("{}\n")
+        res = {"steps": cfg["train"]["steps"], "heldout_curve": [[0, 0.0]]}
+        (sd / "summary.json").write_text(json.dumps(res))
+        return {"paused": {"status": "PAUSED_AT_DEADLINE"}, "resumed_at_step": 5, "result": res}
+    return run
+
+
+def _rl_env(tmp_path, monkeypatch, verdicts):
+    _prep(tmp_path / "w")
+    monkeypatch.setenv(rehearsal.STATE_ROOT_ENV, str(tmp_path / "tmp"))
+    monkeypatch.setattr(rehearsal, "RL_STATE_FREE_GB", 0.001)
+    calls = []
+    monkeypatch.setattr(rehearsal, "run_paused_then_resumed", _fake_rl(calls, verdicts))
+    return _ns(tmp_path / "w"), calls
+
+
+def _ns(work, **kw):
+    return argparse.Namespace(work=str(work), gpu=None, **kw)
+
+
+def test_rl_state_lives_outside_the_output_folder_and_is_removed(tmp_path, monkeypatch):
+    args, calls = _rl_env(tmp_path, monkeypatch, [None])
+    info = rehearsal.stage_rl(args, model=tmp_path / "m")
+    state = Path(calls[0]["train"]["state_dir"])
+    assert state.parent == tmp_path / "tmp" and not state.exists() and "screen_verdict" not in info
+    assert "screen.json" in info["score_files"]
+
+
+@parametrize("verdict", ["NO_GO_TRUNCATED", "NO_GO_MIXED_BAND"])
+def test_a_no_go_screen_is_recorded_and_rl_runs_unscreened(tmp_path, monkeypatch, verdict):
+    args, calls = _rl_env(tmp_path, monkeypatch, [verdict, None])
+    info = rehearsal.stage_rl(args, model=tmp_path / "m")
+    sd = tmp_path / "w" / "rl_dt"
+    assert info["screen_verdict"] == verdict and info["resumed_at_step"] == 5
+    assert "screen" in calls[0]["train"] and "screen" not in calls[1]["train"]
+    assert json.loads((sd / "screen_verdict.json").read_text())["status"] == verdict
+    assert {"screen.json", "screen_verdict.json", "config_screen.yaml"} <= set(info["score_files"])
+
+
+def test_a_no_go_without_a_screen_is_refused(tmp_path, monkeypatch):
+    args, _ = _rl_env(tmp_path, monkeypatch, ["NO_GO_MIXED_BAND", "NO_GO_MIXED_BAND"])
+    with pytest.raises(RuntimeError, match="without a screen"):
+        rehearsal.stage_rl(args, model=tmp_path / "m")
+
+
+def test_full_sft_deletes_its_resume_state_after_the_check(tmp_path, monkeypatch):
+    work = tmp_path / "w"
+    sd = work / "sft_full"
+
+    def fake_kill(cmd, state, log, env=None):
+        (sd / "model").mkdir(parents=True)
+        state.write_bytes(b"x")
+        log_ = [{"step": i + 1, "loss": 2.0 - 0.05 * i} for i in range(10)]
+        (sd / "train_report.json").write_text(json.dumps({"log": log_, "first_loss": 2.0, "last_loss": 1.55}))
+        return {"resumed_from_step": 10}
+
+    monkeypatch.setattr(rehearsal, "run_killed_then_resumed", fake_kill)
+    monkeypatch.setattr(rehearsal, "SFT_FULL_FREE_GB", 0.001)
+    monkeypatch.setattr(rehearsal.stage, "write_manifest", lambda *a, **k: None)
+    info = rehearsal.stage_sft(_ns(work, arm="full"))
+    assert info["loss_fell"] and not (sd / "train_state.pt").exists() and not (sd / "model").exists()
 
 
 @parametrize("trainable", [False, True])
@@ -258,11 +341,6 @@ def test_pause_then_resume_through_train_py(tmp_path, granite):
     assert r["resumed_at_step"] == 2 and r["result"]["steps"] == 4 and r["result"]["router_unchanged"] is True
     rows = [json.loads(x) for x in (tmp_path / "rl" / "metrics.jsonl").read_text().splitlines() if x.strip()]
     assert [x["step"] for x in rows] == [1, 2, 3, 4]
-
-
-def _ns(work):
-    import argparse  # noqa: PLC0415
-    return argparse.Namespace(work=str(work), gpu=None)
 
 
 # ---------------------------------------------------------------- kernel plan
