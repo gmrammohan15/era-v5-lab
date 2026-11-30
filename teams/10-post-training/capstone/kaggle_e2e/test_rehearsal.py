@@ -18,6 +18,7 @@ import push  # noqa: E402
 import rehearsal  # noqa: E402
 
 parametrize = pytest.mark.parametrize
+fixture = pytest.fixture
 
 
 # ---------------------------------------------------------------- commands and configs
@@ -155,7 +156,7 @@ def tiny_granite(path: Path, vocab: int = 64) -> Path:
     return path
 
 
-@pytest.fixture(scope="module")
+@fixture(scope="module")
 def granite(tmp_path_factory):
     pytest.importorskip("transformers")
     return tiny_granite(tmp_path_factory.mktemp("g") / "granite")
